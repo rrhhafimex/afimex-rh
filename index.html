@@ -167,7 +167,7 @@ input.field-ok { border-color: #16a34a; background: #f0fdf4; }
     <div style="display:flex;align-items:center;gap:12px">
       <div>
         <div class="topbar-title">AFIMEX PEOPLE</div>
-        <div class="topbar-sub">V 12.3.1 | Recursos Humanos</div>
+        <div class="topbar-sub">V 12.5.0 | Recursos Humanos</div>
       </div>
     </div>
     <div style="position:absolute;left:50%;transform:translateX(-50%)">
@@ -9980,10 +9980,14 @@ function penAgregarComentario(id){
 // (3) PDF Faltas Injustificadas de Workbeat = faltas, cruce por número.
 // v12.3.1: conceptos IC001/IC002 (antes IC0001/IC0002 por error)
 // Genera IC001 (sueldo) e IC002 (séptimo día, solo semana).
+// v12.4.0: trabajo por PERIODO (Semana N / Quincena N) + sección de INCIDENCIAS
+// (formato AFX-FR543-RH Pagos Extraordinarios), reporte global, un layout por
+// concepto con el periodo en el nombre del archivo y control de descargas.
 // ═══════════════════════════════════════════════════════════════════════════
-window._lay = window._lay || { tab:'semana', filtro:'todos',
-  semana:{ fiscal:null, fiscalNombre:'', excel:null, excelNombre:'', pdf:null, pdfNombre:'', filas:[], pdfSinFiscal:[], presSinFiscal:[] },
-  quincena:{ fiscal:null, fiscalNombre:'', excel:null, excelNombre:'', pdf:null, pdfNombre:'', filas:[], pdfSinFiscal:[], presSinFiscal:[] } };
+function _layEstadoVacio(){ return { fiscal:null, fiscalNombre:'', excel:null, excelNombre:'', pdf:null, pdfNombre:'', filas:[], pdfSinFiscal:[], presSinFiscal:[], inc:{ archivos:[], filas:[], catalogo:{} } }; }
+window._lay = window._lay || { tab:'semana', filtro:'todos', seccion:'sueldo', filtroInc:'todos',
+  periodo:{ semana:{num:'',anio:new Date().getFullYear()}, quincena:{num:'',anio:new Date().getFullYear()} },
+  semana:_layEstadoVacio(), quincena:_layEstadoVacio() };
 const LAY_CFG = {
   semana:   { label:'Semana',   tn:'SEM', dias:6,  septimo:true  },
   quincena: { label:'Quincena', tn:'QNA', dias:15, septimo:false }
@@ -10159,18 +10163,235 @@ function layRecalcular(tab){
   });
 }
 
+// ── Periodo de trabajo ────────────────────────────────────────────────────
+function layPeriodo(tab){ const p=_lay.periodo[tab||_lay.tab]; return p; }
+function layPeriodoTxt(tab){ tab=tab||_lay.tab; const p=_lay.periodo[tab]; return LAY_CFG[tab].label+(p.num?' '+p.num:''); }
+function layPeriodoListo(tab){
+  tab=tab||_lay.tab; const p=_lay.periodo[tab];
+  if(!(parseInt(p.num)>0)){ showToast('⚠ Primero indica el número de '+LAY_CFG[tab].label.toLowerCase()+' en "Periodo de trabajo"','#dc2626'); const i=document.getElementById('lay-per-num'); if(i) i.focus(); return false; }
+  return true;
+}
+function laySetPeriodo(campo,v){ _lay.periodo[_lay.tab][campo]=campo==='num'?String(parseInt(v)||''):(parseInt(v)||new Date().getFullYear()); layIncRevisar(_lay.tab); render(); }
+function _layArchivo(s){ return String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[\\/:*?"<>|]+/g,' ').replace(/\s+/g,' ').trim(); }   // sin acentos: algunos navegadores pierden el nombre
+function _layNombreDescarga(tab, concepto, nombreConcepto){ return _layArchivo(layPeriodoTxt(tab)+' - '+concepto+(nombreConcepto?' '+nombreConcepto:''))+'.xlsx'; }
+
+// ── Control de descargas por periodo (se guarda en esta computadora) ──────
+function _layControl(){ try{ return JSON.parse(localStorage.getItem('afimex-lay-control')||'[]'); }catch(e){ return []; } }
+function _layRegistrar(tab, concepto, nombre, renglones, total){
+  const p=_lay.periodo[tab]; const l=_layControl();
+  l.push({tipo:tab, num:p.num, anio:p.anio, periodo:layPeriodoTxt(tab)+' · '+p.anio, concepto, nombre, renglones, total:_lay2(total), usuario:(currentUser&&currentUser.nombre)||'', fecha:new Date().toISOString()});
+  try{ localStorage.setItem('afimex-lay-control', JSON.stringify(l.slice(-2000))); }catch(e){}
+}
+async function _layEscribirLayout(tab, concepto, nombreConcepto, filas){
+  await _layXLSX();
+  const ws=XLSX.utils.aoa_to_sheet(filas);
+  filas.forEach((f,r)=>{ ws[XLSX.utils.encode_cell({r,c:1})]={t:'s',v:f[1]}; const b=XLSX.utils.encode_cell({r,c:3}); if(ws[b]) ws[b].z='0.00'; });
+  const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, String(concepto).slice(0,31));
+  XLSX.writeFile(wb, _layNombreDescarga(tab, concepto, nombreConcepto));
+  const total=filas.reduce((a,f)=>a+f[3],0);
+  _layRegistrar(tab, concepto, nombreConcepto||'', filas.length, total);
+  return total;
+}
+
+// ── Lectura del formato AFX-FR543-RH (Pagos Extraordinarios) ──────────────
+function _layTxt(v){ return String(v===null||v===undefined?'':v).trim(); }
+function _layUp(v){ return _layTxt(v).normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase(); }
+async function layLeerFR543(file){
+  await _layXLSX();
+  const wb=XLSX.read(new Uint8Array(await file.arrayBuffer()),{type:'array'});
+  const j=_layLeerFR564(wb, file); if(j) return j;   // formato de nómina Porteo/Jafra
+  // catálogo de conceptos que viene dentro del archivo
+  const catalogo={};
+  const hc=wb.SheetNames.find(n=>/concepto/i.test(n));
+  if(hc){
+    const a=XLSX.utils.sheet_to_json(wb.Sheets[hc],{header:1,raw:true,defval:''});
+    let ci=-1,cn=-1,ini=0;
+    for(let i=0;i<Math.min(a.length,15);i++){ const r=a[i].map(_layUp); const x=r.findIndex(v=>v==='CODIGO'), y=r.findIndex(v=>v==='CONCEPTO'); if(x>=0&&y>=0){ci=x;cn=y;ini=i+1;break;} }
+    if(ci>=0) for(let i=ini;i<a.length;i++){ const c=_layUp(a[i][ci]); if(c) catalogo[c]=_layTxt(a[i][cn]); }
+  }
+  // hoja de captura: la que tenga NOMBRE + MONTO en un mismo renglón
+  let hoja=null, A=null, hr=-1;
+  for(const n of wb.SheetNames){
+    const a=XLSX.utils.sheet_to_json(wb.Sheets[n],{header:1,raw:true,defval:''});
+    for(let i=0;i<Math.min(a.length,40);i++){ const r=a[i].map(_layUp); if(r.some(v=>/^NOMBRE/.test(v)) && r.some(v=>/MONTO|IMPORTE/.test(v))){ hoja=n; A=a; hr=i; break; } }
+    if(hoja) break;
+  }
+  if(!hoja) throw new Error('no encontré la tabla de pagos (columnas NOMBRE y MONTO)');
+  const H=A[hr].map(_layUp);
+  const col=(f)=>H.findIndex(f);
+  const cNom=col(v=>/NOMINA|^NOM$|^NUM/.test(v) && !/CODIGO/.test(v));
+  const cNombre=col(v=>/^NOMBRE/.test(v)), cPuesto=col(v=>/PUESTO/.test(v)), cCod=col(v=>/CODIGO/.test(v));
+  const cConc=col(v=>/^CONCEPTO/.test(v)), cMonto=col(v=>/MONTO|IMPORTE/.test(v)), cMotivo=col(v=>/MOTIVO|DESCRIPCION/.test(v));
+  // datos del encabezado (etiqueta arriba, valor abajo; o etiqueta "X:" y valor a la derecha)
+  const enc={};
+  const buscar=(rx)=>{
+    for(let i=0;i<hr;i++) for(let j=0;j<A[i].length;j++){
+      const v=_layUp(A[i][j]); if(!v || !rx.test(v)) continue;
+      const abajo=A[i+1]&&_layTxt(A[i+1][j]); if(abajo && i+1<hr) return abajo;
+      for(let k=j+1;k<A[i].length;k++){ const d=_layTxt(A[i][k]); if(d) return d; }
+    }
+    return '';
+  };
+  enc.oficina=buscar(/^OFICINA/); enc.tipo=_layUp(buscar(/TIPO DE PERIODO|^PERIODO/)); enc.num=parseInt(buscar(/NO\.? PERIODO|NUMERO DE PERIODO/))||'';
+  enc.anio=parseInt(buscar(/^ANO$/))||''; enc.solicitante=buscar(/SOLICITANTE|REPORTA/);
+  if(/^(\d+)$/.test(String(enc.tipo))){ enc.num=enc.num||parseInt(enc.tipo); enc.tipo=''; }
+  // renglones
+  const filas=[]; let omitidosEjemplo=0;
+  for(let i=hr+1;i<A.length;i++){
+    const r=A[i]; const primera=_layUp(r.find(v=>_layTxt(v))||'');
+    if(/^RENGLONES|^TOTAL|^RESUMEN|^NOMBRE Y FIRMA|^ELABORO/.test(primera)) break;
+    const nombre=cNombre>=0?_layTxt(r[cNombre]):'', nom=cNom>=0?_layNom4(r[cNom]):'';
+    const montoRaw=cMonto>=0?r[cMonto]:''; const monto=typeof montoRaw==='number'?montoRaw:parseFloat(String(montoRaw).replace(/[$,\s]/g,''));
+    const codigo=cCod>=0?_layUp(r[cCod]).replace(/\s+/g,''):'';
+    const motivo=cMotivo>=0?_layTxt(r[cMotivo]):'';
+    if(!nombre && !nom && !(monto>0)) continue;
+    if(/EJEMPLO/.test(_layUp(nombre+' '+motivo))){ omitidosEjemplo++; continue; }
+    filas.push({renglon:i+1, nomRep:nom==='0000'?'':nom, nombreRep:nombre, puesto:cPuesto>=0?_layTxt(r[cPuesto]):'', codigo,
+      conceptoRep:cConc>=0?_layTxt(r[cConc]):'', monto:monto>0?_lay2(monto):0, motivo});
+  }
+  return {archivo:file.name, hoja, formato:'FR543', enc, filas, catalogo, omitidosEjemplo, avisosArchivo:[]};
+}
+
+
+// ── v12.5.0: Formato de nómina de Porteo / Jafra (AFX-FR564-RH) ────────────
+// Un renglón por persona; cada columna de pago va a su código de Workbeat.
+const LAY_JAFRA_COLS = [
+  {col:'ENTREGAS',      cod:'IC0016', concepto:'ENTREGAS'},
+  {col:'RECOLECCIONES', cod:'IC0004', concepto:'RECOLECCIONES'},
+  {col:'BONOS',         cod:'IC0014', concepto:'BONOS'}
+];
+function _layEsFR564(A){ for(let i=0;i<Math.min(A.length,40);i++){ const r=A[i].map(_layUp); if(r.includes('EMPLEADO') && r.includes('ENTREGAS') && r.some(v=>/^BONO/.test(v))) return i; } return -1; }
+function _layLeerFR564(wb, file){
+  let A=null, hr=-1, hoja='';
+  for(const n of wb.SheetNames){ const a=XLSX.utils.sheet_to_json(wb.Sheets[n],{header:1,raw:true,defval:''}); const h=_layEsFR564(a); if(h>=0){ A=a; hr=h; hoja=n; break; } }
+  if(!A) return null;
+  const H=A[hr].map(_layUp);
+  const cNum=H.findIndex(v=>/^N[°ºO.]?$|^NO\.?$|^NUM|^NOMINA/.test(v)), cNom=H.indexOf('EMPLEADO');
+  const cTot=H.indexOf('TOTAL'), cObs=H.findIndex(v=>/OBSERVACION/.test(v));
+  const cols=LAY_JAFRA_COLS.map(c=>({...c, i:H.findIndex(v=>v===c.col || (c.col==='BONOS' && /^BONO/.test(v)))})).filter(c=>c.i>=0);
+  // encabezado: "NOMINA SEMANAL 48", año, "Departamento: X", responsable sobre "Responsable de area"
+  const enc={oficina:'',tipo:'',num:'',anio:'',solicitante:''};
+  for(let i=0;i<hr;i++) A[i].forEach(v=>{
+    const u=_layUp(v);
+    let m=u.match(/NOMINA\s+(SEMANAL|QUINCENAL)\s+(\d+)/); if(m){ enc.tipo=m[1]==='SEMANAL'?'SEMANA':'QUINCENA'; enc.num=parseInt(m[2]); }
+    m=u.match(/^(SEMANA|QUINCENA)\s*:?\s*(\d+)$/); if(m && !enc.num){ enc.tipo=m[1]; enc.num=parseInt(m[2]); }
+    if(/^20\d\d$/.test(u) && !enc.anio) enc.anio=parseInt(u);
+    m=_layTxt(v).match(/^Departamento\s*:\s*(.+)$/i); if(m) enc.oficina=m[1].trim();
+  });
+  for(let i=hr;i<A.length;i++) for(let j=0;j<A[i].length;j++) if(/RESPONSABLE/.test(_layUp(A[i][j])) && i>0){ const ar=_layTxt(A[i-1][j]); if(ar) enc.solicitante=ar; }
+  if(!enc.oficina) enc.oficina='Porteo';
+  const filas=[], avisosArchivo=[]; let vistos=0;
+  for(let i=hr+1;i<A.length;i++){
+    const r=A[i]; const nombre=_layTxt(r[cNom]); const numRaw=r[cNum];
+    if(!nombre){ if(vistos) break; else continue; }
+    if(numRaw!=='' && isNaN(parseInt(numRaw))) break;      // leyenda (A = Asistencia…)
+    vistos++;
+    const nom=_layNom4(numRaw); const obs=cObs>=0?_layTxt(r[cObs]):'';
+    let suma=0;
+    cols.forEach(c=>{
+      const v=r[c.i]; const m=typeof v==='number'?v:parseFloat(String(v).replace(/[$,\s]/g,''));
+      if(m>0){ suma+=m; filas.push({renglon:i+1, nomRep:nom, nombreRep:nombre, puesto:'', codigo:c.cod, conceptoRep:c.concepto, monto:_lay2(m), motivo:c.col+(obs?' · '+obs:'')}); }
+    });
+    if(cTot>=0){ const t=parseFloat(r[cTot]); if(t>0 && Math.abs(t-suma)>0.01) avisosArchivo.push(nombre+': total '+_layMXN(t)+' ≠ suma '+_layMXN(suma)); }
+  }
+  const catalogo={}; LAY_JAFRA_COLS.forEach(c=>{ catalogo[c.cod]=c.concepto; });
+  return {archivo:file.name, hoja, formato:'FR564', enc, filas, catalogo, omitidosEjemplo:0, avisosArchivo};
+}
+
+// ── Cruce y validación de incidencias ─────────────────────────────────────
+function layIncRevisar(tab){
+  const st=_lay[tab], inc=st.inc, p=_lay.periodo[tab];
+  const fis=st.fiscal?st.fiscal.empleados:[];
+  const porNum={}; fis.forEach(f=>{ porNum[String(parseInt(f.num))]=f; });
+  const porKey={}; fis.forEach(f=>{ (porKey[f.key]=porKey[f.key]||[]).push(f); });
+  inc.catalogo={}; inc.archivos.forEach(a=>Object.assign(inc.catalogo,a.catalogo||{}));
+  inc.archivos.forEach(a=>{
+    const av=[];
+    if(a.enc.tipo && !_layUp(a.enc.tipo).startsWith(LAY_CFG[tab].label.toUpperCase())) av.push('El archivo es de '+a.enc.tipo.toLowerCase());
+    if(p.num && a.enc.num && String(a.enc.num)!==String(p.num)) av.push('Periodo '+a.enc.num+' (trabajas el '+p.num+')');
+    if(p.anio && a.enc.anio && String(a.enc.anio)!==String(p.anio)) av.push('Año '+a.enc.anio);
+    a.avisos=av.concat(a.avisosArchivo||[]);
+  });
+  inc.filas.forEach(f=>{
+    f.avisos=[]; f.err='';
+    const key=_layNorm(f.nombreRep);
+    let m=null, via='';
+    const manual=f.nomManual?porNum[String(parseInt(f.nomManual))]:null;
+    if(f.nomManual){ if(manual){ m=manual; via='manual'; } else f.err='El '+f.nomManual+' no está en la lista fiscal'; }
+    if(!m && f.nomRep && porNum[String(parseInt(f.nomRep))]){
+      const c=porNum[String(parseInt(f.nomRep))];
+      if(!f.nombreRep || _laySim(key,c.key)>=0.6){ m=c; via='número'; }
+      else f.avisos.push('El '+f.nomRep+' en la lista fiscal es '+c.nombre);
+    }
+    if(!m && key){
+      const ex=porKey[key];
+      if(ex && ex.length===1){ m=ex[0]; via='nombre'; }
+      else { let best=null,bs=0,sec=0; fis.forEach(x=>{ const s=_laySim(key,x.key); if(s>bs){sec=bs;bs=s;best=x;} else if(s>sec) sec=s; });
+        if(best && bs>=0.75 && bs>sec){ m=best; via='parecido'; f.avisos.push('Nombre parecido: '+best.nombre); } }
+    }
+    f.num=m?m.num:''; f.nombreFis=m?m.nombre:''; f.via=via;
+    if(!fis.length) f.err='Falta cargar la lista fiscal';
+    else if(!m && !f.err) f.err='No se encontró en la lista fiscal: captura el número';
+    const cod=(f.codManual||f.codigo||'').toUpperCase();
+    f.cod=cod; f.concepto=inc.catalogo[cod]||f.conceptoRep||'';
+    if(!cod) f.err=f.err||'Sin código de nómina';
+    else if(Object.keys(inc.catalogo).length && !inc.catalogo[cod]) f.avisos.push('Código no está en el catálogo');
+    if(!(f.monto>0)) f.err=f.err||'Sin monto';
+  });
+  const cnt={}; inc.filas.forEach(f=>{ if(f.incluir&&f.num&&f.cod){ const k=f.num+'|'+f.cod; cnt[k]=(cnt[k]||0)+1; } });
+  inc.filas.forEach(f=>{ const k=f.num+'|'+f.cod; f.dup=f.incluir&&f.num&&f.cod&&cnt[k]>1?cnt[k]:0; if(f.dup) f.avisos.push('Posible duplicado ('+f.dup+' veces '+f.cod+')'); });
+}
+function _layIncValidas(tab){ return _lay[tab].inc.filas.filter(f=>f.incluir && !f.err); }
+function _layIncPorConcepto(tab){
+  const g={};
+  _layIncValidas(tab).forEach(f=>{ const c=g[f.cod]=g[f.cod]||{cod:f.cod,concepto:f.concepto,porNum:{},total:0}; c.porNum[f.num]=_lay2((c.porNum[f.num]||0)+f.monto); c.total+=f.monto; if(!c.concepto) c.concepto=f.concepto; });
+  return Object.values(g).sort((a,b)=>a.cod.localeCompare(b.cod));
+}
+
 // ── Pantalla ──────────────────────────────────────────────────────────────
-function layoutsHTML(){
-  const tab=_lay.tab, st=_lay[tab], cfg=LAY_CFG[tab];
-  const btnTab=(id,l)=>`<button onclick="_lay.tab='${id}';render()" style="padding:8px 22px;border:none;cursor:pointer;font-size:13px;font-weight:${tab===id?700:500};border-bottom:3px solid ${tab===id?'var(--afimex-blue)':'transparent'};background:transparent;color:${tab===id?'var(--afimex-blue)':'var(--text2)'}">${l}</button>`;
-  const caja=(n,titulo,desc,nombre,accept,fn)=>`
-    <div style="flex:1;min-width:240px;border:1.5px dashed ${nombre?'#16a34a':'var(--border)'};border-radius:10px;padding:14px;background:${nombre?'#f0fdf4':'white'}">
-      <div style="font-size:12px;font-weight:700;color:var(--afimex-blue)">${n}. ${titulo}</div>
+const _layTd='padding:5px 8px;border-bottom:1px solid var(--border)';
+function _layCaja(n,titulo,desc,nombre,accept,fn,tab,multi){
+  return `<div style="flex:1;min-width:230px;border:1.5px dashed ${nombre?'#16a34a':'var(--border)'};border-radius:10px;padding:14px;background:${nombre?'#f0fdf4':'white'}">
+      <div style="font-size:12px;font-weight:700;color:var(--afimex-blue)">${n?n+'. ':''}${titulo}</div>
       <div style="font-size:11px;color:var(--text2);margin:3px 0 10px">${desc}</div>
-      <label class="btn btn-secondary" style="cursor:pointer;font-size:12px">📂 ${nombre?'Cambiar archivo':'Seleccionar archivo'}
-        <input type="file" accept="${accept}" style="display:none" onchange="${fn}(this.files[0],'${tab}');this.value=''"></label>
+      <label class="btn btn-secondary" style="cursor:pointer;font-size:12px">📂 ${multi?'Agregar archivos':(nombre?'Cambiar archivo':'Seleccionar archivo')}
+        <input type="file" accept="${accept}" ${multi?'multiple':''} style="display:none" onchange="${fn}(${multi?'this.files':'this.files[0]'},'${tab}');this.value=''"></label>
       ${nombre?`<div style="font-size:12px;margin-top:8px;color:#166534;font-weight:600">✓ ${nombre}</div>`:''}
     </div>`;
+}
+function _layTarjetas(items){
+  return `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">${items.map(([k,v])=>`<div style="background:white;border:1px solid var(--border);border-radius:8px;padding:10px 12px"><div style="font-size:10px;color:var(--text2);text-transform:uppercase;font-weight:600">${k}</div><div style="font-size:15px;font-weight:700;color:var(--afimex-blue);margin-top:2px">${v}</div></div>`).join('')}</div>`;
+}
+function layoutsHTML(){
+  const tab=_lay.tab, st=_lay[tab], cfg=LAY_CFG[tab], p=_lay.periodo[tab];
+  const btnTab=(id,l)=>`<button onclick="_lay.tab='${id}';render()" style="padding:8px 22px;border:none;cursor:pointer;font-size:13px;font-weight:${tab===id?700:500};border-bottom:3px solid ${tab===id?'var(--afimex-blue)':'transparent'};background:transparent;color:${tab===id?'var(--afimex-blue)':'var(--text2)'}">${l}</button>`;
+  const sec=_lay.seccion;
+  const btnSec=(id,l)=>`<button onclick="_lay.seccion='${id}';render()" style="padding:7px 16px;border-radius:99px;border:1px solid ${sec===id?'var(--afimex-blue)':'var(--border)'};cursor:pointer;font-size:12px;font-weight:600;background:${sec===id?'var(--afimex-blue)':'white'};color:${sec===id?'white':'var(--text2)'}">${l}</button>`;
+  const hayAlgo=st.fiscal||st.excel||st.pdf||st.inc.archivos.length;
+  return `
+  <div class="content" style="padding:20px">
+    <h2 style="font-size:16px;font-weight:700;color:var(--afimex-blue)">📥 Layouts Workbeat</h2>
+    <div style="font-size:12px;color:var(--text2);margin:2px 0 12px">Sueldo y séptimo día con faltas · incidencias de nómina (pagos extraordinarios) · un layout por concepto</div>
+    <div style="display:flex;align-items:flex-end;justify-content:space-between;border-bottom:1px solid var(--border);margin-bottom:14px">
+      <div style="display:flex">${btnTab('semana','📅 Semana')}${btnTab('quincena','🗓 Quincena')}</div>
+      ${hayAlgo?`<button onclick="layNuevaCarga('${tab}')" class="btn btn-secondary" style="font-size:12px;padding:5px 12px;margin-bottom:6px">🧹 Nueva carga</button>`:''}
+    </div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:stretch;margin-bottom:14px">
+      <div style="background:var(--afimex-blue);color:white;border-radius:10px;padding:12px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.4px;opacity:.85">PERIODO DE TRABAJO</div>
+        <div style="font-size:15px;font-weight:700">${cfg.label}</div>
+        <input id="lay-per-num" type="number" min="1" max="53" value="${p.num}" placeholder="No." onchange="laySetPeriodo('num',this.value)" style="width:70px;padding:6px 8px;border-radius:6px;border:none;font-size:14px;font-weight:700;text-align:center">
+        <input type="number" value="${p.anio}" onchange="laySetPeriodo('anio',this.value)" style="width:80px;padding:6px 8px;border-radius:6px;border:none;font-size:14px;text-align:center">
+        <div style="font-size:11px;opacity:.85">Los archivos se descargan como<br><b>${_layNombreDescarga(tab,'IC0003','CONCEPTO')}</b></div>
+      </div>
+      ${_layCaja('','Lista de personal · CONTPAQi fiscal','Código y nombre · base para sueldo e incidencias',st.fiscalNombre,'.xls,.xlsx,.csv','layCargarFiscal',tab,false)}
+    </div>
+    <div style="display:flex;gap:8px;margin-bottom:16px">${btnSec('sueldo','💵 Sueldo y séptimo')}${btnSec('inc','🧾 Incidencias'+(st.inc.filas.length?' ('+st.inc.filas.length+')':''))}${btnSec('global','📊 Reporte global')}${btnSec('control','📋 Control del periodo')}</div>
+    ${sec==='sueldo'?laySecSueldo(tab):sec==='inc'?laySecInc(tab):sec==='global'?laySecGlobal(tab):laySecControl(tab)}
+  </div>`;
+}
+function laySecSueldo(tab){
+  const st=_lay[tab], cfg=LAY_CFG[tab];
   const listo=st.fiscal&&st.excel&&st.pdf;
   const f=_lay.filtro;
   const filas=st.filas.map((x,i)=>({...x,i})).filter(x=> f==='todos' || (f==='faltas'&&x.faltas>0) || (f==='avisos'&&(x.aviso||x.estado!=='ok')));
@@ -10181,19 +10402,12 @@ function layoutsHTML(){
   const fb=(id,l)=>`<button onclick="_lay.filtro='${id}';render()" style="font-size:11px;padding:4px 10px;border-radius:99px;border:1px solid var(--border);cursor:pointer;background:${f===id?'var(--afimex-blue)':'white'};color:${f===id?'white':'var(--text2)'}">${l}</button>`;
   const colorFila=(x,k)=> x.estado==='sinSD'?'#fef2f2' : x.estado==='cero'?'#f1f5f9' : x.aviso?'#fffbeb' : (k%2?'var(--bg2)':'white');
   return `
-  <div class="content" style="padding:20px">
-    <h2 style="font-size:16px;font-weight:700;color:var(--afimex-blue)">📥 Layouts Workbeat</h2>
-    <div style="font-size:12px;color:var(--text2);margin:2px 0 12px">Sueldo presupuestal (no fiscal) con descuento de faltas · IC001 sueldo${cfg.septimo?' · IC002 séptimo día':''}</div>
-    <div style="display:flex;border-bottom:1px solid var(--border);margin-bottom:16px">${btnTab('semana','📅 Semana')}${btnTab('quincena','🗓 Quincena')}</div>
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
-      ${caja(1,'CONTPAQi fiscal (Excel)','Código y nombre · lista de personas y número de nómina',st.fiscalNombre,'.xls,.xlsx,.csv','layCargarFiscal')}
-      ${caja(2,'CONTPAQi presupuestal (Excel)','Nombre y SD presupuestal (no fiscal)',st.excelNombre,'.xls,.xlsx,.csv','layCargarExcel')}
-      ${caja(3,'Faltas Workbeat (PDF)','Reporte de Faltas Injustificadas',st.pdfNombre,'.pdf','layCargarPDF')}
+      ${_layCaja(2,'CONTPAQi presupuestal (Excel)','Nombre y SD presupuestal (no fiscal)',st.excelNombre,'.xls,.xlsx,.csv','layCargarExcel',tab,false)}
+      ${_layCaja(3,'Faltas Workbeat (PDF)','Reporte de Faltas Injustificadas',st.pdfNombre,'.pdf','layCargarPDF',tab,false)}
     </div>
-    ${!listo?`<div style="padding:30px;text-align:center;color:var(--text2);background:white;border:1px solid var(--border);border-radius:var(--radius)">Carga los tres archivos para calcular el layout de ${cfg.label.toLowerCase()}.</div>`:`
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">
-      ${[['Periodo',st.pdf.periodo||'—'],['Personas (fiscal)',st.filas.length],['Entran al layout',ok.filter(x=>x.sueldo>0).length],['Con faltas',cF+' ('+st.filas.reduce((a,x)=>a+(x.faltas||0),0)+' faltas)'],['Total IC001',_layMXN(tot1)]].concat(cfg.septimo?[['Total IC002',_layMXN(tot2)]]:[]).map(([k,v])=>`<div style="background:white;border:1px solid var(--border);border-radius:8px;padding:10px 12px"><div style="font-size:10px;color:var(--text2);text-transform:uppercase;font-weight:600">${k}</div><div style="font-size:15px;font-weight:700;color:var(--afimex-blue);margin-top:2px">${v}</div></div>`).join('')}
-    </div>
+    ${!listo?`<div style="padding:30px;text-align:center;color:var(--text2);background:white;border:1px solid var(--border);border-radius:var(--radius)">Carga la lista fiscal, el presupuestal y el PDF de faltas para calcular sueldo${cfg.septimo?' y séptimo día':''}.</div>`:`
+    ${_layTarjetas([['Faltas del PDF',st.pdf.periodo||'—'],['Personas (fiscal)',st.filas.length],['Entran al layout',ok.filter(x=>x.sueldo>0).length],['Con faltas',cF+' ('+st.filas.reduce((a,x)=>a+(x.faltas||0),0)+' faltas)'],['Total IC001',_layMXN(tot1)]].concat(cfg.septimo?[['Total IC002',_layMXN(tot2)]]:[]))}
     ${(sinSD||st.pdfSinFiscal.length||st.filas.some(x=>x.aviso)||cero)?`<div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:10px 14px;font-size:12px;color:#92400e;margin-bottom:12px;line-height:1.6">
       ${sinSD?`⚠ <b>${sinSD}</b> no están en el Excel presupuestal: captura su SD en la tabla o no entrarán al layout.<br>`:''}
       ${st.filas.some(x=>x.sdOrigen==='parecido')?`⚠ <b>${st.filas.filter(x=>x.sdOrigen==='parecido').length}</b> se cruzaron con un nombre parecido (posible error de captura): revísalos.<br>`:''}
@@ -10232,8 +10446,115 @@ function layoutsHTML(){
     </div>
     ${st.presSinFiscal.length?`<details style="margin-top:12px;font-size:12px;color:var(--text2)"><summary style="cursor:pointer">ℹ ${st.presSinFiscal.length} en el presupuestal que no están en el fiscal (no entran al layout)</summary>
       <div style="margin-top:6px;line-height:1.7">${st.presSinFiscal.map(p=>p.nombre+' ('+_layMXN(p.sd)+')').join(' · ')}</div></details>`:''}
-    ${st.excel.omitidos.length?`<div style="font-size:11px;color:var(--text2);margin-top:6px">Omitidos del presupuestal: ${st.excel.omitidos.join(', ')}</div>`:''}`}
-  </div>`;
+    ${st.excel.omitidos.length?`<div style="font-size:11px;color:var(--text2);margin-top:6px">Omitidos del presupuestal: ${st.excel.omitidos.join(', ')}</div>`:''}`}`;
+}
+function laySecInc(tab){
+  const st=_lay[tab], inc=st.inc, f=_lay.filtroInc;
+  const filas=inc.filas.map((x,i)=>({...x,i})).filter(x=> f==='todos' || (f==='avisos'&&(x.err||x.avisos.length)) || (f==='excluidos'&&!x.incluir));
+  const val=_layIncValidas(tab), grupos=_layIncPorConcepto(tab);
+  const errores=inc.filas.filter(x=>x.err).length, dups=inc.filas.filter(x=>x.dup).length, excl=inc.filas.filter(x=>!x.incluir).length;
+  const fb=(id,l)=>`<button onclick="_lay.filtroInc='${id}';render()" style="font-size:11px;padding:4px 10px;border-radius:99px;border:1px solid var(--border);cursor:pointer;background:${f===id?'var(--afimex-blue)':'white'};color:${f===id?'white':'var(--text2)'}">${l}</button>`;
+  const codigos=Object.keys(inc.catalogo).sort();
+  return `
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      ${_layCaja('','Reportes de incidencias','Pagos extraordinarios (AFX-FR543-RH) y nómina Porteo/Jafra (AFX-FR564-RH: Entregas→IC0016, Recolecciones→IC0004, Bonos→IC0014) · varios a la vez',inc.archivos.length?inc.archivos.length+' archivo(s) cargado(s)':'','.xlsx,.xls','layCargarIncidencias',tab,true)}
+    </div>
+    ${inc.archivos.length?`
+    <div style="background:white;border:1px solid var(--border);border-radius:8px;margin-bottom:14px;overflow:auto">
+      <table style="width:100%;border-collapse:collapse;font-size:12px">
+        <tr style="background:var(--bg2);color:var(--text2);font-size:11px"><th style="${_layTd};text-align:left">Archivo</th><th style="${_layTd};text-align:left">Oficina</th><th style="${_layTd};text-align:left">Periodo</th><th style="${_layTd};text-align:left">Solicitante</th><th style="${_layTd};text-align:center">Renglones</th><th style="${_layTd};text-align:right">Total</th><th style="${_layTd};text-align:left">Avisos</th><th style="${_layTd}"></th></tr>
+        ${inc.archivos.map((a,i)=>{ const fr=inc.filas.filter(x=>x.archivoId===a.id); return `<tr style="background:${a.avisos.length?'#fffbeb':'white'}">
+          <td style="${_layTd};font-weight:600">${a.archivo}<div style="font-weight:400;font-size:10px;color:var(--text2)">${a.formato==='FR564'?'Nómina Porteo/Jafra · AFX-FR564-RH':'Pagos extraordinarios · AFX-FR543-RH'}</div></td><td style="${_layTd}">${a.enc.oficina||'—'}</td>
+          <td style="${_layTd}">${a.enc.tipo?a.enc.tipo.charAt(0)+a.enc.tipo.slice(1).toLowerCase():''} ${a.enc.num||''} ${a.enc.anio||''}</td><td style="${_layTd}">${a.enc.solicitante||'—'}</td>
+          <td style="${_layTd};text-align:center">${fr.length}${a.omitidosEjemplo?` <span style="color:var(--text2);font-size:10px">(+${a.omitidosEjemplo} ejemplo omitido)</span>`:''}</td>
+          <td style="${_layTd};text-align:right;font-weight:600">${_layMXN(fr.reduce((s,x)=>s+(x.monto||0),0))}</td>
+          <td style="${_layTd};color:#b45309;font-size:11px">${a.avisos.join(' · ')}</td>
+          <td style="${_layTd};text-align:right"><button onclick="layQuitarArchivo('${tab}',${i})" title="Quitar archivo" style="background:#fee2e2;color:#dc2626;border:none;border-radius:4px;padding:3px 8px;cursor:pointer;font-size:11px">✕</button></td></tr>`; }).join('')}
+      </table>
+    </div>
+    ${_layTarjetas([['Periodo',layPeriodoTxt(tab)+' · '+_lay.periodo[tab].anio],['Renglones',inc.filas.length],['Válidos para layout',val.length],['Personas',new Set(val.map(x=>x.num)).size],['Conceptos',grupos.length],['Total incidencias',_layMXN(val.reduce((s,x)=>s+x.monto,0))]])}
+    ${(errores||dups||excl||!st.fiscal)?`<div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:10px 14px;font-size:12px;color:#92400e;margin-bottom:12px;line-height:1.6">
+      ${!st.fiscal?'⚠ Carga la <b>lista de personal (CONTPAQi fiscal)</b> arriba para asignar los números de nómina.<br>':''}
+      ${errores?`⚠ <b>${errores}</b> renglones con error (en rojo) no entran al layout: corrígelos en la tabla.<br>`:''}
+      ${dups?`⚠ <b>${dups}</b> renglones son posible duplicado (misma persona y mismo código). Si es el mismo pago, desmarca uno en "Incluir".<br>`:''}
+      ${excl?`ℹ <b>${excl}</b> renglones excluidos a mano.`:''}
+    </div>`:''}
+    <div style="background:white;border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px">
+      <div style="font-size:12px;font-weight:700;color:var(--afimex-blue);margin-bottom:8px">Layouts por concepto</div>
+      ${grupos.length?`<div style="display:flex;gap:8px;flex-wrap:wrap">${grupos.map(g=>`<button class="btn btn-primary" style="font-size:12px" onclick="layDescargarInc('${tab}','${g.cod}')">⬇ ${g.cod} · ${g.concepto||'—'} <span style="opacity:.8;font-weight:400">(${Object.keys(g.porNum).length} · ${_layMXN(g.total)})</span></button>`).join('')}
+        <button class="btn btn-secondary" style="font-size:12px" onclick="layDescargarIncTodos('${tab}')">⬇ Todos los conceptos</button></div>`:'<div style="font-size:12px;color:var(--text2)">Sin renglones válidos todavía.</div>'}
+      <div style="font-size:11px;color:var(--text2);margin-top:6px">Si una persona tiene varios renglones del mismo concepto, en el layout van sumados en un solo renglón.</div>
+    </div>
+    <div style="display:flex;gap:6px;margin-bottom:8px">${fb('todos','Todos')}${fb('avisos','Con avisos / errores')}${fb('excluidos','Excluidos')}</div>
+    <datalist id="lay-cods">${codigos.map(c=>`<option value="${c}">${inc.catalogo[c]}</option>`).join('')}</datalist>
+    <div style="overflow:auto;max-height:520px;border:1px solid var(--border);border-radius:8px;background:white">
+      <table style="width:100%;border-collapse:collapse;font-size:12px">
+        <thead><tr style="background:var(--afimex-blue);color:white;position:sticky;top:0">
+          <th style="padding:7px 8px">Incluir</th><th style="padding:7px 8px;text-align:left">Nómina</th><th style="padding:7px 8px;text-align:left">Nombre (fiscal)</th><th style="padding:7px 8px;text-align:left">Como lo reportaron</th>
+          <th style="padding:7px 8px;text-align:left">Código</th><th style="padding:7px 8px;text-align:left">Concepto</th><th style="padding:7px 8px;text-align:right">Monto</th>
+          <th style="padding:7px 8px;text-align:left">Motivo</th><th style="padding:7px 8px;text-align:left">Oficina</th><th style="padding:7px 8px;text-align:left">Avisos</th></tr></thead>
+        <tbody>${filas.map((x,k)=>{ const a=inc.archivos.find(z=>z.id===x.archivoId)||{enc:{}}; return `
+          <tr style="background:${x.err?'#fef2f2':!x.incluir?'#f1f5f9':(x.avisos.length?'#fffbeb':(k%2?'var(--bg2)':'white'))};${!x.incluir?'color:#94a3b8':''}">
+            <td style="padding:4px 8px;text-align:center"><input type="checkbox" ${x.incluir?'checked':''} onchange="layIncIncluir('${tab}',${x.i},this.checked)"></td>
+            <td style="padding:4px 8px">${x.num&&x.via!=='manual'?`<b style="color:var(--afimex-blue)">${x.num}</b>`:`<input value="${x.nomManual||''}" placeholder="No." onchange="layIncNum('${tab}',${x.i},this.value)" style="width:60px;padding:3px 6px;border:1px solid ${x.num?'var(--border)':'#dc2626'};border-radius:4px;font-size:12px">`}</td>
+            <td style="padding:4px 8px;font-weight:600">${x.nombreFis||'—'}</td>
+            <td style="padding:4px 8px;font-size:11px;color:var(--text2)">${x.nomRep?x.nomRep+' · ':''}${x.nombreRep}</td>
+            <td style="padding:4px 8px">${x.cod&&inc.catalogo[x.cod]?`<b style="color:#E8650A">${x.cod}</b>`:`<input list="lay-cods" value="${x.cod||''}" placeholder="Código" onchange="layIncCod('${tab}',${x.i},this.value)" style="width:80px;padding:3px 6px;border:1px solid #dc2626;border-radius:4px;font-size:12px">`}</td>
+            <td style="padding:4px 8px;font-size:11px">${x.concepto||'—'}</td>
+            <td style="padding:4px 8px;text-align:right;font-weight:600">${_layMXN(x.monto)}</td>
+            <td style="padding:4px 8px;font-size:11px;max-width:260px">${x.motivo||''}</td>
+            <td style="padding:4px 8px;font-size:11px">${a.enc.oficina||''}</td>
+            <td style="padding:4px 8px;font-size:11px">${x.err?`<span style="color:#dc2626;font-weight:600">${x.err}</span>${x.avisos.length?' · ':''}`:''}<span style="color:#b45309">${x.avisos.join(' · ')}</span></td>
+          </tr>`; }).join('')}</tbody>
+      </table>
+    </div>`:`<div style="padding:30px;text-align:center;color:var(--text2);background:white;border:1px solid var(--border);border-radius:var(--radius)">Agrega los reportes de este periodo: pagos extraordinarios (AFX-FR543-RH) y nómina Porteo/Jafra (AFX-FR564-RH).</div>`}`;
+}
+function _layGlobalDatos(tab){
+  const st=_lay[tab], cfg=LAY_CFG[tab];
+  const personas={}; const cols=[];
+  const add=(num,nombre,cod,conc,monto,ofi)=>{ if(!(monto>0)) return; const p=personas[num]=personas[num]||{num,nombre,oficinas:new Set(),m:{}}; if(ofi) p.oficinas.add(ofi); p.m[cod]=_lay2((p.m[cod]||0)+monto); if(!cols.find(c=>c.cod===cod)) cols.push({cod,conc}); };
+  const sueldoListo=st.fiscal&&st.excel&&st.pdf;
+  if(sueldoListo){ st.filas.filter(x=>x.estado==='ok').forEach(x=>{ add(x.num,x.nombre,'IC001','Sueldo',x.sueldo); if(cfg.septimo) add(x.num,x.nombre,'IC002','Séptimo día',x.septimo); }); }
+  _layIncValidas(tab).forEach(x=>{ const a=st.inc.archivos.find(z=>z.id===x.archivoId)||{enc:{}}; add(x.num,x.nombreFis,x.cod,x.concepto,x.monto,a.enc.oficina); });
+  cols.sort((a,b)=>(a.cod==='IC001'?-2:a.cod==='IC002'?-1:0)-(b.cod==='IC001'?-2:b.cod==='IC002'?-1:0) || a.cod.localeCompare(b.cod));
+  const lista=Object.values(personas).sort((a,b)=>a.num.localeCompare(b.num));
+  return {cols, lista, sueldoListo};
+}
+function laySecGlobal(tab){
+  const {cols,lista,sueldoListo}=_layGlobalDatos(tab);
+  const tot={}; cols.forEach(c=>{ tot[c.cod]=lista.reduce((s,p)=>s+(p.m[c.cod]||0),0); });
+  const gran=Object.values(tot).reduce((a,b)=>a+b,0);
+  return `
+    ${_layTarjetas([['Periodo',layPeriodoTxt(tab)+' · '+_lay.periodo[tab].anio],['Personas',lista.length],['Conceptos',cols.length],['Total a pagar',_layMXN(gran)]])}
+    ${!sueldoListo?`<div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px 14px;font-size:12px;color:#1e40af;margin-bottom:12px">ℹ El sueldo y séptimo no están incluidos: carga sus archivos en "💵 Sueldo y séptimo" para que entren al reporte global.</div>`:''}
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div style="font-size:12px;color:var(--text2)">Todo lo que se va a pagar en el periodo, por persona y por concepto (solo renglones válidos e incluidos).</div>
+      <button class="btn btn-primary" onclick="layDescargarGlobal('${tab}')" ${lista.length?'':'disabled style="opacity:.5"'}>⬇ Descargar reporte global (Excel)</button>
+    </div>
+    ${lista.length?`<div style="overflow:auto;max-height:540px;border:1px solid var(--border);border-radius:8px;background:white">
+      <table style="width:100%;border-collapse:collapse;font-size:12px">
+        <thead><tr style="background:var(--afimex-blue);color:white;position:sticky;top:0"><th style="padding:7px 8px;text-align:left">Nómina</th><th style="padding:7px 8px;text-align:left">Nombre</th>
+          ${cols.map(c=>`<th style="padding:7px 8px;text-align:right">${c.cod}<div style="font-weight:400;font-size:10px;opacity:.85">${c.conc||''}</div></th>`).join('')}<th style="padding:7px 8px;text-align:right">Total</th></tr></thead>
+        <tbody>${lista.map((p,k)=>`<tr style="background:${k%2?'var(--bg2)':'white'}"><td style="padding:4px 8px;font-weight:700;color:var(--afimex-blue)">${p.num}</td><td style="padding:4px 8px">${p.nombre}</td>
+          ${cols.map(c=>`<td style="padding:4px 8px;text-align:right">${p.m[c.cod]?_layMXN(p.m[c.cod]):'<span style="color:#cbd5e1">—</span>'}</td>`).join('')}<td style="padding:4px 8px;text-align:right;font-weight:700">${_layMXN(Object.values(p.m).reduce((a,b)=>a+b,0))}</td></tr>`).join('')}
+          <tr style="background:#0B3D7A;color:white;font-weight:700;position:sticky;bottom:0"><td style="padding:6px 8px" colspan="2">TOTAL</td>${cols.map(c=>`<td style="padding:6px 8px;text-align:right">${_layMXN(tot[c.cod])}</td>`).join('')}<td style="padding:6px 8px;text-align:right">${_layMXN(gran)}</td></tr>
+        </tbody></table></div>`:'<div style="padding:30px;text-align:center;color:var(--text2);background:white;border:1px solid var(--border);border-radius:var(--radius)">Todavía no hay nada calculado para este periodo.</div>'}`;
+}
+function laySecControl(tab){
+  const p=_lay.periodo[tab];
+  const todos=_layControl().slice().reverse();
+  const mio=todos.filter(x=>x.tipo===tab && String(x.num)===String(p.num) && String(x.anio)===String(p.anio));
+  const filas=_lay.verTodoControl?todos:mio;
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div style="font-size:12px;color:var(--text2)">${_lay.verTodoControl?'Todas las descargas registradas en esta computadora.':'Descargas de <b>'+layPeriodoTxt(tab)+' · '+p.anio+'</b> en esta computadora.'}</div>
+      <label style="font-size:12px;color:var(--text2);cursor:pointer"><input type="checkbox" ${_lay.verTodoControl?'checked':''} onchange="_lay.verTodoControl=this.checked;render()"> Ver todos los periodos</label>
+    </div>
+    ${filas.length?`<div style="overflow:auto;max-height:540px;border:1px solid var(--border);border-radius:8px;background:white"><table style="width:100%;border-collapse:collapse;font-size:12px">
+      <thead><tr style="background:var(--afimex-blue);color:white"><th style="padding:7px 8px;text-align:left">Fecha</th><th style="padding:7px 8px;text-align:left">Periodo</th><th style="padding:7px 8px;text-align:left">Concepto</th><th style="padding:7px 8px;text-align:center">Renglones</th><th style="padding:7px 8px;text-align:right">Total</th><th style="padding:7px 8px;text-align:left">Usuario</th></tr></thead>
+      <tbody>${filas.map((x,k)=>`<tr style="background:${k%2?'var(--bg2)':'white'}"><td style="padding:4px 8px">${new Date(x.fecha).toLocaleString('es-MX',{dateStyle:'short',timeStyle:'short'})}</td><td style="padding:4px 8px">${x.periodo}</td>
+        <td style="padding:4px 8px"><b style="color:#E8650A">${x.concepto}</b> ${x.nombre||''}</td><td style="padding:4px 8px;text-align:center">${x.renglones}</td><td style="padding:4px 8px;text-align:right;font-weight:600">${_layMXN(x.total)}</td><td style="padding:4px 8px">${x.usuario}</td></tr>`).join('')}</tbody></table></div>`
+      :'<div style="padding:30px;text-align:center;color:var(--text2);background:white;border:1px solid var(--border);border-radius:var(--radius)">Aún no se ha descargado nada de este periodo.</div>'}`;
 }
 
 // ── Acciones ──────────────────────────────────────────────────────────────
@@ -10244,7 +10565,7 @@ async function layCargarFiscal(file, tab){
     const r=await layLeerFiscal(file);
     if(!r.empleados.length){ showToast('No encontré código y nombre en el Excel fiscal','#dc2626'); return; }
     _lay[tab].fiscal=r; _lay[tab].fiscalNombre=file.name+' · '+r.empleados.length+' personas';
-    layCalcular(tab); render();
+    layCalcular(tab); layIncRevisar(tab); render();
     showToast('✓ Fiscal cargado: '+r.empleados.length+' personas');
   }catch(e){ showToast('Error leyendo el Excel fiscal: '+e.message,'#dc2626'); }
 }
@@ -10271,23 +10592,105 @@ async function layCargarPDF(file, tab){
     showToast(otros ? '⚠ '+otros+' personas del PDF no son de '+LAY_CFG[tab].label.toLowerCase()+' ('+LAY_CFG[tab].tn+')' : '✓ PDF cargado: '+r.empleados.length+' personas con faltas', otros?'#d97706':'#16a34a');
   }catch(e){ showToast('Error leyendo el PDF: '+e.message,'#dc2626'); }
 }
+async function layCargarIncidencias(files, tab){
+  if(!files || !files.length) return;
+  const inc=_lay[tab].inc; let ok=0, err=[];
+  for(const file of Array.from(files)){
+    if(inc.archivos.some(a=>a.archivo===file.name && a.tam===file.size)){ err.push(file.name+' (ya estaba cargado)'); continue; }
+    try{
+      const r=await layLeerFR543(file);
+      const id='A'+Date.now()+Math.random().toString(36).slice(2,6);
+      inc.archivos.push({id, archivo:file.name, tam:file.size, formato:r.formato, enc:r.enc, catalogo:r.catalogo, omitidosEjemplo:r.omitidosEjemplo, avisosArchivo:r.avisosArchivo||[], avisos:[]});
+      r.filas.forEach(f=>inc.filas.push({...f, archivoId:id, incluir:true, nomManual:'', codManual:'', avisos:[]}));
+      ok++;
+    }catch(e){ err.push(file.name+': '+e.message); }
+  }
+  layIncRevisar(tab); render();
+  if(err.length) showToast('⚠ '+err.join(' · '),'#d97706'); else showToast('✓ '+ok+' archivo(s) de incidencias cargados');
+}
+function layQuitarArchivo(tab,i){
+  const inc=_lay[tab].inc, a=inc.archivos[i]; if(!a) return;
+  if(!confirm('¿Quitar '+a.archivo+' y sus renglones?')) return;
+  inc.archivos.splice(i,1); inc.filas=inc.filas.filter(f=>f.archivoId!==a.id);
+  layIncRevisar(tab); render();
+}
+function layIncIncluir(tab,i,v){ _lay[tab].inc.filas[i].incluir=v; layIncRevisar(tab); render(); }
+function layIncNum(tab,i,v){ _lay[tab].inc.filas[i].nomManual=_layNom4(v); layIncRevisar(tab); render(); }
+function layIncCod(tab,i,v){ _lay[tab].inc.filas[i].codManual=_layUp(v).replace(/\s+/g,''); layIncRevisar(tab); render(); }
+// vaciar la pestaña actual para una nueva carga (el periodo se conserva)
+function layNuevaCarga(tab){
+  if(!confirm('¿Limpiar '+LAY_CFG[tab].label.toLowerCase()+' para una nueva carga?\n\nSe quitan la lista fiscal, el presupuestal, el PDF de faltas, los reportes de incidencias y lo capturado a mano. El control de descargas se conserva. No afecta la otra pestaña ni nada más del sistema.')) return;
+  _lay[tab]=_layEstadoVacio();
+  _lay.filtro='todos'; _lay.filtroInc='todos';
+  render();
+  showToast('🧹 '+LAY_CFG[tab].label+' lista para una nueva carga');
+}
 function layEditarSD(tab,i,v){ _lay[tab].filas[i].sdManual=v; layRecalcular(tab); render(); }
 async function layDescargar(tab, concepto){
-  const st=_lay[tab], cfg=LAY_CFG[tab];
+  if(!layPeriodoListo(tab)) return;
+  const st=_lay[tab];
   const campo=concepto==='IC001'?'sueldo':'septimo';
   const sinSD=st.filas.filter(x=>x.estado==='sinSD').length;
   if(sinSD && !confirm(sinSD+' personas no tienen SD presupuestal y NO entrarán al layout.\n\n¿Descargar de todos modos?')) return;
   const filas=st.filas.filter(x=>x.estado==='ok').map(x=>[concepto, x.num, 0, _lay2(x[campo])])
     .filter(f=>f[3]>0);   // SD $0 o semana completa de faltas: no se cargan
   try{
-    await _layXLSX();
-    const ws=XLSX.utils.aoa_to_sheet(filas);
-    filas.forEach((f,r)=>{ ws[XLSX.utils.encode_cell({r,c:1})]={t:'s',v:f[1]}; const b=XLSX.utils.encode_cell({r,c:3}); if(ws[b]) ws[b].z='0.00'; });
-    const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, concepto);
-    const per=(st.pdf&&st.pdf.periodo||'').replace(/\//g,'-').replace(/ al /,'_al_');
-    XLSX.writeFile(wb, 'Layout_'+concepto+'_'+cfg.label+(per?'_'+per:'')+'.xlsx');
-    showToast('✓ '+concepto+': '+filas.length+' renglones · '+_layMXN(filas.reduce((a,f)=>a+f[3],0)));
+    const total=await _layEscribirLayout(tab, concepto, concepto==='IC001'?'Sueldo':'Septimo dia', filas);
+    showToast('✓ '+concepto+': '+filas.length+' renglones · '+_layMXN(total));
   }catch(e){ showToast('Error generando el layout: '+e.message,'#dc2626'); }
+}
+async function layDescargarInc(tab, cod, silencioso){
+  if(!layPeriodoListo(tab)) return false;
+  const g=_layIncPorConcepto(tab).find(x=>x.cod===cod); if(!g) return false;
+  if(!silencioso){
+    const errores=_lay[tab].inc.filas.filter(x=>x.err && x.incluir).length;
+    if(errores && !confirm(errores+' renglones con error NO entrarán a ningún layout.\n\n¿Descargar de todos modos?')) return false;
+  }
+  const filas=Object.keys(g.porNum).sort().map(n=>[cod, n, 0, _lay2(g.porNum[n])]).filter(f=>f[3]>0);
+  try{
+    const total=await _layEscribirLayout(tab, cod, g.concepto, filas);
+    if(!silencioso) showToast('✓ '+cod+': '+filas.length+' renglones · '+_layMXN(total));
+    return true;
+  }catch(e){ showToast('Error generando el layout: '+e.message,'#dc2626'); return false; }
+}
+async function layDescargarIncTodos(tab){
+  if(!layPeriodoListo(tab)) return;
+  const errores=_lay[tab].inc.filas.filter(x=>x.err && x.incluir).length;
+  if(errores && !confirm(errores+' renglones con error NO entrarán a ningún layout.\n\n¿Descargar de todos modos?')) return;
+  const gs=_layIncPorConcepto(tab); let n=0;
+  for(const g of gs){ if(await layDescargarInc(tab,g.cod,true)) n++; await new Promise(r=>setTimeout(r,400)); }
+  showToast('✓ '+n+' layouts descargados');
+}
+async function layDescargarGlobal(tab){
+  if(!layPeriodoListo(tab)) return;
+  const st=_lay[tab], p=_lay.periodo[tab];
+  const {cols,lista}=_layGlobalDatos(tab);
+  try{
+    await _layXLSX();
+    const per=layPeriodoTxt(tab)+' · '+p.anio;
+    const enc=[['AFIMEX · REPORTE GLOBAL DE NÓMINA'],['Periodo: '+per],['Generado: '+new Date().toLocaleString('es-MX')+(currentUser?' · '+currentUser.nombre:'')],[]];
+    // Hoja 1: por persona
+    const h1=['Nómina','Nombre','Oficina(s)'].concat(cols.map(c=>c.cod+' '+(c.conc||''))).concat(['Total']);
+    const r1=lista.map(x=>[x.num,x.nombre,[...x.oficinas].join(', ')].concat(cols.map(c=>x.m[c.cod]||0)).concat([_lay2(Object.values(x.m).reduce((a,b)=>a+b,0))]));
+    const tot=['','TOTAL',''].concat(cols.map(c=>_lay2(lista.reduce((s,x)=>s+(x.m[c.cod]||0),0)))); tot.push(_lay2(tot.slice(3).reduce((a,b)=>a+b,0)));
+    const ws1=XLSX.utils.aoa_to_sheet(enc.concat([h1]).concat(r1).concat([tot]));
+    ws1['!cols']=[{wch:8},{wch:38},{wch:22}].concat(cols.map(()=>({wch:16}))).concat([{wch:16}]);
+    // Hoja 2: por concepto
+    const r2=cols.map(c=>[c.cod,c.conc||'',lista.filter(x=>x.m[c.cod]).length,_lay2(lista.reduce((s,x)=>s+(x.m[c.cod]||0),0))]);
+    const ws2=XLSX.utils.aoa_to_sheet(enc.concat([['Código','Concepto','Personas','Total']]).concat(r2).concat([['','TOTAL','',_lay2(r2.reduce((s,x)=>s+x[3],0))]]));
+    ws2['!cols']=[{wch:10},{wch:34},{wch:10},{wch:16}];
+    // Hoja 3: detalle de incidencias
+    const h3=['Archivo','Oficina','Solicitante','Nómina','Nombre (fiscal)','Como lo reportaron','Código','Concepto','Monto','Motivo','Incluido','Avisos / errores'];
+    const r3=st.inc.filas.map(x=>{ const a=st.inc.archivos.find(z=>z.id===x.archivoId)||{enc:{}}; return [a.archivo,a.enc.oficina||'',a.enc.solicitante||'',x.num||'',x.nombreFis||'',(x.nomRep?x.nomRep+' · ':'')+x.nombreRep,x.cod||'',x.concepto||'',x.monto||0,x.motivo||'',(x.incluir&&!x.err)?'Sí':'No',[x.err].concat(x.avisos).filter(Boolean).join(' · ')]; });
+    const ws3=XLSX.utils.aoa_to_sheet(enc.concat([h3]).concat(r3));
+    ws3['!cols']=[{wch:28},{wch:16},{wch:24},{wch:8},{wch:34},{wch:34},{wch:9},{wch:24},{wch:12},{wch:40},{wch:9},{wch:40}];
+    [[ws1,3],[ws2,3],[ws3,8]].forEach(([ws,cm])=>{ const R=XLSX.utils.decode_range(ws['!ref']); for(let r=5;r<=R.e.r;r++) for(let c=0;c<=R.e.c;c++){ const a=XLSX.utils.encode_cell({r,c}); if(ws[a]&&typeof ws[a].v==='number'&&(ws===ws1?c>=cm:ws===ws2?c===3:c===8)) ws[a].z='"$"#,##0.00'; if(ws[a]&&c===0&&ws!==ws2&&typeof ws[a].v==='string') ws[a].t='s'; } });
+    const wb=XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb,ws1,'Por persona'); XLSX.utils.book_append_sheet(wb,ws2,'Por concepto'); XLSX.utils.book_append_sheet(wb,ws3,'Detalle incidencias');
+    XLSX.writeFile(wb, _layArchivo(layPeriodoTxt(tab)+' - Reporte global')+'.xlsx');
+    _layRegistrar(tab,'GLOBAL','Reporte global',lista.length,Number(tot[tot.length-1])||0);
+    showToast('✓ Reporte global descargado');
+  }catch(e){ showToast('Error generando el reporte: '+e.message,'#dc2626'); }
 }
 
 // ── BASE: filtrar sin re-render completo ──────────────────────────────────
